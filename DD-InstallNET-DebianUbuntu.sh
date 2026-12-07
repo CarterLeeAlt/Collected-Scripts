@@ -353,6 +353,7 @@ install_dependencies() {
     local -a checks=(curl:curl cpio:cpio gzip:gzip flock:util-linux find:findutils awk:mawk sed:sed grep:grep sha256sum:coreutils)
     local -A missing=()
     local dependency
+    if [[ $TARGET_OS == debian && $AUTO_CONFIG == 1 ]]; then checks+=(xz:xz-utils); fi
     if [[ ! ( $AUTO_CONFIG == 0 && $LOADER == 1 ) ]]; then checks+=(ip:iproute2); fi
     if [[ $AUTO_CONFIG == 1 ]]; then checks+=(lsblk:util-linux findmnt:util-linux); fi
     if [[ $TARGET_OS != dd && $AUTO_CONFIG == 1 ]]; then checks+=(openssl:openssl); fi
@@ -1008,6 +1009,17 @@ DEBIAN_MIRRORS_GLOBAL=(
     https://ftp.debian.org/debian
     https://ftp.yz.yamagata-u.ac.jp/pub/linux/debian
     https://ftp.acc.umu.se/debian
+    https://archive.debian.org/debian
+)
+DEBIAN_SECURITY_ARCHIVE_CN=(
+    https://mirror.nju.edu.cn/debian-archive/debian-security
+    https://mirrors.aliyun.com/debian-archive/debian-security
+    https://mirrors.tencent.com/debian-archive/debian-security
+    https://mirrors.huaweicloud.com/debian-archive/debian-security
+)
+DEBIAN_SECURITY_GLOBAL=(
+    https://security.debian.org/debian-security
+    https://archive.debian.org/debian-security
 )
 DEBIAN_FIRMWARE_CN=(
     https://mirrors.ustc.edu.cn/debian-cdimage/firmware
@@ -1062,15 +1074,53 @@ build_mirror_pool() {
     done
 }
 
+filter_curl_progress() {
+    local ch= at_start=1 in_bar=0
+    while IFS= read -r -d '' -n 1 ch; do
+        if [[ $ch == $'\r' || $ch == $'\n' ]]; then
+            printf '%s' "$ch" >&2
+            at_start=1
+            in_bar=0
+            continue
+        fi
+        if (( at_start )); then
+            case $ch in
+                ' ') printf ' ' >&2; continue ;;
+                '#'|'='|'-'|'O') in_bar=1; at_start=0 ;;
+                *) at_start=0 ;;
+            esac
+        fi
+        if (( in_bar )); then
+            case $ch in
+                '#') printf '=' >&2 ;;
+                '%') printf '%%' >&2; in_bar=0 ;;
+                '='|'-'|'O'|' '|[0-9]|'.') printf '%s' "$ch" >&2 ;;
+                *) printf '%s' "$ch" >&2; in_bar=0 ;;
+            esac
+        else
+            printf '%s' "$ch" >&2
+        fi
+    done
+}
+
 download_try() {
     local url=$1 destination=$2 label=${3:-}
-    local -a progress_flags=(--silent --show-error)
+    local -a common_flags=(--connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 --output "$destination")
+    local rc=0
     if [[ -n $label ]]; then
         log INFO "Downloading $label..."
-        if [[ -t 2 ]]; then progress_flags=(--progress-bar); fi
     fi
-    if ! curl_mirror "$url" "${progress_flags[@]}" --connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 \
-        --output "$destination" || [[ ! -s $destination ]]; then
+    if [[ -n $label && -t 2 ]]; then
+        # Replace '#' in progress frames so terminal syntax highlighters do not treat the bar as a comment and bleed color into the next line.
+        if curl_mirror "$url" --progress-bar "${common_flags[@]}" 2>&1 >/dev/null | filter_curl_progress; then
+            rc=${PIPESTATUS[0]}
+        else
+            rc=${PIPESTATUS[0]}
+        fi
+    else
+        curl_mirror "$url" --silent --show-error "${common_flags[@]}" || rc=$?
+    fi
+    if (( rc != 0 )) || [[ ! -s $destination ]]; then
         rm -f "$destination"
         return 1
     fi
@@ -1090,6 +1140,52 @@ verify_download_try() {
     hash=$(manifest_hash "$directory/SHA256SUMS" "$3") || return 1
     (cd "$directory"; printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || return 1
     log ' OK ' "Verified SHA-256: $name."
+}
+
+debian_security_ok() {
+    local base=$1 suite=$TARGET_CODENAME-security index_base ext raw_file dec_file sample_path
+    local awk_program='
+        /^Package:[[:space:]]+/ { pkg=$2; next }
+        /^Filename:[[:space:]]+/ {
+            if (NF == 2 && $2 ~ /^[^\/?#][^[:space:]?#]*\.deb$/ && $2 !~ /(^|\/)\.\.(\/|$)/) {
+                if (!first) first=$2
+                if (pkg=="openssh-server" && !ssh) ssh=$2
+            }
+        }
+        END {
+            if (ssh) print ssh
+            else if (first) print first
+        }
+    '
+    index_base=$base/dists/$suite/main/binary-$TARGET_ARCH
+    if ! ( http_ok "$base/dists/$suite/InRelease" 2>/dev/null || http_ok "$base/dists/$suite/Release" 2>/dev/null ); then
+        return 1
+    fi
+    dec_file=$WORK_DIR/security-packages.txt
+    for ext in xz gz; do
+        raw_file=$WORK_DIR/security-packages.$ext
+        rm -f "$raw_file" "$dec_file"
+        if ! http_ok "$index_base/Packages.$ext" 2>/dev/null || ! download_try "$index_base/Packages.$ext" "$raw_file" 2>/dev/null; then
+            continue
+        fi
+        if [[ $ext == xz ]]; then
+            if ! xz -dc "$raw_file" > "$dec_file" 2>/dev/null; then
+                rm -f "$raw_file" "$dec_file"
+                continue
+            fi
+        else
+            if ! gzip -dc "$raw_file" > "$dec_file" 2>/dev/null; then
+                rm -f "$raw_file" "$dec_file"
+                continue
+            fi
+        fi
+        sample_path=$(awk "$awk_program" "$dec_file") || sample_path=
+        rm -f "$raw_file" "$dec_file"
+        if [[ -n $sample_path && $sample_path == *.deb && $sample_path != /* && $sample_path != *..* ]] && http_ok "$base/$sample_path" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 fetch_debian() {
@@ -1118,21 +1214,31 @@ fetch_debian() {
     done
     [[ -n $MIRROR_SELECTED ]] || die 'All Debian installer mirrors failed download or verification.'
     log ' OK ' "Debian installer mirror selected: $MIRROR_SELECTED"
-    SECURITY_URI=https://security.debian.org/debian-security
-    if [[ $REGION == cn ]]; then
-        local -a sec_candidates=()
+    SECURITY_URI=
+    if [[ $AUTO_CONFIG == 1 ]]; then
+        local -a sec_cn=() sec_candidates=()
+        local preferred_sec= sec_uri
         for candidate in "${DEBIAN_MIRRORS_CN[@]}"; do
-            if [[ $MIRROR_SELECTED == "$candidate" ]]; then sec_candidates+=("$candidate"); break; fi
-        done
-        for candidate in "${DEBIAN_MIRRORS_CN[@]}"; do
-            if (( ${#sec_candidates[@]} == 0 )) || [[ $candidate != "${sec_candidates[0]}" ]]; then sec_candidates+=("$candidate"); fi
-        done
-        for candidate in "${sec_candidates[@]}"; do
-            if http_ok "${candidate%/debian}/debian-security/dists/$TARGET_CODENAME-security/Release"; then
-                SECURITY_URI=${candidate%/debian}/debian-security
-                break
+            sec_uri=${candidate%/debian}/debian-security
+            sec_cn+=("$sec_uri")
+            if [[ $REGION == cn && $MIRROR_SELECTED == "$candidate" ]]; then
+                preferred_sec=$sec_uri
             fi
         done
+        sec_cn+=("${DEBIAN_SECURITY_ARCHIVE_CN[@]}")
+        build_mirror_pool sec_candidates sec_cn DEBIAN_SECURITY_GLOBAL "$preferred_sec"
+        for sec_uri in "${sec_candidates[@]}"; do
+            if debian_security_ok "$sec_uri"; then
+                SECURITY_URI=$sec_uri
+                break
+            fi
+            log WARN "Debian security repository $sec_uri is unreachable or missing packages; trying next mirror."
+        done
+        if [[ -n $SECURITY_URI ]]; then
+            log ' OK ' "Debian security repository selected: $SECURITY_URI"
+        else
+            log WARN "No working Debian security repository found for $TARGET_CODENAME; continuing without security updates."
+        fi
     fi
     if [[ $FIRMWARE == 1 ]]; then
         available=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
@@ -1720,11 +1826,12 @@ generate_debian_storage() {
 }
 
 generate_preseed() {
-    local mirror=${MIRROR_SELECTED#*://} security=${SECURITY_URI#*://} packages
+    local mirror=${MIRROR_SELECTED#*://} packages security_components='main contrib non-free'
     local protocol=${MIRROR_SELECTED%%://*}
     local mirror_path=/${mirror#*/}
     if [[ $mirror != */* ]]; then mirror_path=/; fi
-    mirror=${mirror%%/*} security=${security%%/*}
+    mirror=${mirror%%/*}
+    if (( TARGET_VER_MAJOR >= 12 )); then security_components+=' non-free-firmware'; fi
     cat <<PRESEED
 d-i debian-installer/locale string en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
@@ -1747,8 +1854,7 @@ d-i mirror/suite string $TARGET_CODENAME
 d-i mirror/udeb/suite string $TARGET_CODENAME
 d-i apt-setup/contrib boolean true
 d-i apt-setup/non-free boolean true
-d-i apt-setup/services-select multiselect security, updates
-d-i apt-setup/security_host string $security
+d-i apt-setup/services-select multiselect updates
 d-i passwd/root-login boolean true
 d-i passwd/make-user boolean false
 d-i passwd/root-password-crypted password $ROOT_PASS_HASH
@@ -1772,6 +1878,13 @@ popularity-contest popularity-contest/participate boolean false
 d-i preseed/late_command string cp /reinstall/reinstall-post.sh /target/tmp/reinstall-post.sh && in-target /bin/bash -e /tmp/reinstall-post.sh && rm -f /target/tmp/reinstall-post.sh
 PRESEED
     if (( TARGET_VER_MAJOR >= 12 )); then printf 'd-i apt-setup/non-free-firmware boolean true\n'; fi
+    if [[ -n $SECURITY_URI ]]; then
+        if [[ $SECURITY_URI == https://* && $protocol != https ]]; then
+            printf 'd-i base-installer/includes string ca-certificates\n'
+        fi
+        printf 'd-i apt-setup/local0/repository string %s %s-security %s\n' "$SECURITY_URI" "$TARGET_CODENAME" "$security_components"
+        printf 'd-i apt-setup/local0/source boolean false\n'
+    fi
     if debian_static_boot; then
         printf 'd-i netcfg/enable boolean false\n'
     else
