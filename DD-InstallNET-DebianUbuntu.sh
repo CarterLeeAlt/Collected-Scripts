@@ -8,8 +8,8 @@ INSTALLNET_ENTRY=installnet-reinstall
 TEMP_SWAP=/swapspace.reinstall
 WORK_DIR= TRANSACTION_DIR= TRANSACTION_DEST= TRANSACTION_CHANGED=0
 SWAP_OWNED=0
-HTTP_FLAGS=(--globoff --fail --silent --show-error --location --proto '=http,https' --proto-redir '=http,https')
-HTTPS_FLAGS=(--globoff --fail --silent --show-error --location --proto '=https' --proto-redir '=https')
+HTTP_FLAGS=(--globoff --fail --location --proto '=http,https' --proto-redir '=http,https')
+HTTPS_FLAGS=(--globoff --fail --location --proto '=https' --proto-redir '=https')
 DEBIAN_EFI_MB=538
 DEBIAN_BIOSGRUB_MB=2
 DEBIAN_BOOT_MB=1024
@@ -983,7 +983,7 @@ curl_mirror() {
 }
 
 http_status() {
-    curl_mirror "$1" --head --connect-timeout 12 --max-time 25 --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}'
+    curl_mirror "$1" --silent --show-error --head --connect-timeout 12 --max-time 25 --retry 1 --retry-delay 1 --output /dev/null --write-out '%{http_code}'
 }
 
 http_ok() {
@@ -992,8 +992,13 @@ http_ok() {
 }
 
 download() {
-    local url=$1 destination=$2
-    curl_mirror "$url" --connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 \
+    local url=$1 destination=$2 label=${3:-}
+    local -a progress_flags=(--silent --show-error)
+    if [[ -n $label ]]; then
+        log INFO "Downloading $label..."
+        if [[ -t 2 ]]; then progress_flags=(--progress-bar); fi
+    fi
+    curl_mirror "$url" "${progress_flags[@]}" --connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 \
         --output "$destination"
     [[ -s $destination ]] || die "Empty download: ${destination##*/}."
 }
@@ -1030,8 +1035,8 @@ fetch_debian() {
     [[ -n $MIRROR_SELECTED ]] || die 'No Debian installer SHA256SUMS endpoint returned HTTP 200.'
     log INFO "Debian installer mirror: $MIRROR_SELECTED"
     download "$url/SHA256SUMS" "$WORK_DIR/SHA256SUMS"
-    download "$url/$prefix/linux" "$WORK_DIR/vmlinuz"
-    download "$url/$prefix/initrd.gz" "$WORK_DIR/upstream.initrd"
+    download "$url/$prefix/linux" "$WORK_DIR/vmlinuz" "Debian $TARGET_VER_FULL kernel ($TARGET_ARCH)"
+    download "$url/$prefix/initrd.gz" "$WORK_DIR/upstream.initrd" "Debian $TARGET_VER_FULL initrd ($TARGET_ARCH)"
     verify_download "$WORK_DIR" vmlinuz "$prefix/linux"
     verify_download "$WORK_DIR" upstream.initrd "$prefix/initrd.gz"
     SECURITY_URI=https://security.debian.org/debian-security
@@ -1042,7 +1047,7 @@ fetch_debian() {
         firmware_url=https://cdimage.debian.org/cdimage/firmware/$TARGET_CODENAME/current
         mkdir "$WORK_DIR/firmware"
         download "$firmware_url/SHA256SUMS" "$WORK_DIR/firmware/SHA256SUMS"
-        download "$firmware_url/firmware.cpio.gz" "$WORK_DIR/firmware/firmware.cpio.gz"
+        download "$firmware_url/firmware.cpio.gz" "$WORK_DIR/firmware/firmware.cpio.gz" "Debian $TARGET_VER_FULL firmware"
         verify_download "$WORK_DIR/firmware" firmware.cpio.gz firmware.cpio.gz
     fi
 }
@@ -1093,9 +1098,9 @@ fetch_alpine() {
         fi
     done
     [[ -n $ALPINE_MAIN ]] || die 'No Alpine latest-stable mirror offers all netboot components.'
-    download "$base/vmlinuz-lts" "$WORK_DIR/vmlinuz"
-    download "$base/initramfs-lts" "$WORK_DIR/upstream.initrd"
-    download "$MODLOOP_URL" "$WORK_DIR/modloop-lts"
+    download "$base/vmlinuz-lts" "$WORK_DIR/vmlinuz" "Alpine netboot kernel ($architecture)"
+    download "$base/initramfs-lts" "$WORK_DIR/upstream.initrd" "Alpine netboot initramfs ($architecture)"
+    download "$MODLOOP_URL" "$WORK_DIR/modloop-lts" "Alpine netboot modloop ($architecture)"
     ALPINE_MODLOOP_SHA256=$(sha256sum "$WORK_DIR/modloop-lts")
     ALPINE_MODLOOP_SHA256=${ALPINE_MODLOOP_SHA256%% *}
     log ' OK ' "Downloaded Alpine netboot kernel, initramfs and modloop ($architecture)."
@@ -1615,10 +1620,10 @@ popularity-contest popularity-contest/participate boolean false
 d-i preseed/late_command string cp /reinstall/reinstall-post.sh /target/tmp/reinstall-post.sh && in-target /bin/bash -e /tmp/reinstall-post.sh && rm -f /target/tmp/reinstall-post.sh
 PRESEED
     if (( TARGET_VER_MAJOR >= 12 )); then printf 'd-i apt-setup/non-free-firmware boolean true\n'; fi
-    printf 'd-i preseed/early_command string /bin/sh /reinstall/debian-network.sh\n'
     if debian_static_boot; then
         printf 'd-i netcfg/enable boolean false\n'
     else
+        printf 'd-i preseed/early_command string /bin/sh /reinstall/debian-network.sh\n'
         printf 'd-i netcfg/choose_interface select auto\n'
         if [[ $MODE4 == static ]]; then
             local ip4_addr=${ADDRESSES4[0]%/*} ip4_mask
@@ -1872,9 +1877,9 @@ notice() { printf '[INFO] %s\n' "$*"; }
 complete() { printf '[ OK ] %s\n' "$*"; }
 ALPINE
     declare -f manifest_hash
-    printf '\nfetch() {\n    url=$1\n    shift\n    case $url in\n'
-    printf '        http://*) set -- %s "$@" ;;\n' "${HTTP_FLAGS[*]}"
-    printf '        *) set -- %s "$@" ;;\n' "${HTTPS_FLAGS[*]}"
+    printf '\nfetch() {\n    progress_flag="--silent --show-error"\n    if [ "$1" = --progress ]; then progress_flag="--progress-bar"; shift; fi\n    url=$1\n    shift\n    case $url in\n'
+    printf '        http://*) set -- %s $progress_flag "$@" ;;\n' "${HTTP_FLAGS[*]}"
+    printf '        *) set -- %s $progress_flag "$@" ;;\n' "${HTTPS_FLAGS[*]}"
     cat <<'ALPINE'
     esac
     curl --connect-timeout 15 --speed-limit 1024 --speed-time 60 "$@" -- "$url"
@@ -1946,7 +1951,8 @@ write_ubuntu() {
     fetch "$UBU_SUMS_URL" --max-filesize 8388608 --output SHA256SUMS
     digest=$(manifest_hash SHA256SUMS "$image") || stop "SHA256SUMS does not contain a unique digest for $image."
     [ "$digest" = "$UBU_IMAGE_HASH" ] || stop 'The Ubuntu image checksum changed after staging. Restage InstallNET.'
-    fetch "$IMAGE_URL" --max-filesize "$image_size" --output "$image"
+    notice "Downloading $image ($(((image_size + 1048575) / 1048576)) MiB)..."
+    fetch --progress "$IMAGE_URL" --max-filesize "$image_size" --output "$image"
     printf '%s  %s\n' "$digest" "$image" | sha256sum -c -
     size=$(qemu-img info -f qcow2 --output=json "$image" | awk '/"virtual-size"[[:space:]]*:/ {gsub(/[^0-9]/,"",$0); print; exit}')
     case $size in ''|*[!0-9]*) stop 'Cannot read the expanded QCOW2 size.' ;; esac
@@ -2133,6 +2139,22 @@ pack_initramfs() {
             generate_preseed > "$tree/preseed.cfg"
             generate_debian_disk_hook > "$tree/reinstall/storage.sh"
             generate_debian_network_hook > "$tree/reinstall/debian-network.sh"
+            if debian_static_boot; then
+                local postinst wrapped=0
+                for postinst in "$tree/var/lib/dpkg/info/netcfg.postinst" "$tree/var/lib/dpkg/info/netcfg-static.postinst"; do
+                    if [[ -f $postinst ]]; then
+                        cat > "$postinst" <<'NETCFG_WRAP'
+#!/bin/sh
+set -eu
+netcfg
+/bin/sh /reinstall/debian-network.sh </dev/null >&2
+NETCFG_WRAP
+                        chmod 755 "$postinst"
+                        wrapped=1
+                    fi
+                done
+                (( wrapped == 1 )) || die 'Unsupported Debian installer initramfs: netcfg.postinst not found.'
+            fi
             generate_target_config > "$tree/reinstall/reinstall-post.sh"
             bash -n "$tree/reinstall/reinstall-post.sh"
             log ' OK ' 'Generated Debian preseed and target configuration.'
