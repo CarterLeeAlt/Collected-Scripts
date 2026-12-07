@@ -30,6 +30,7 @@ reset_options() {
     ADDRESSES4=() ADDRESSES6=() EXTRA4=() EXTRA6=() TARGET_DISKS=() DISK_SECTORS=() DISK_WWIDS=()
     TARGET_IFACE= BOOT_IFACE= MAC_ADDRESS= BOOT_ARGS= ROOT_PASS_HASH= GENERATED_PASSWORD=
     SSH_PASSWORD=no APT_URI= SECURITY_URI= MIRROR_SELECTED= ALPINE_MAIN= MODLOOP_URL= ALPINE_MODLOOP_SHA256=
+    UBU_IMAGE_HASH= UBU_MIRRORS=
     EFI=0 VIRTUALIZATION=none MEM_MB=0 SWAP_TOTAL_MB=0
 }
 
@@ -241,6 +242,7 @@ parse_cli() {
     fi
     [[ -z $TARGET_ARCH || $TARGET_ARCH == amd64 || $TARGET_ARCH == arm64 ]] || { fail 'Architecture must be amd64 or arm64.'; return 1; }
     [[ -z $MIRROR || ( $MIRROR != *[?#]* && $MIRROR =~ ^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9_./~%+-]*)?$ ) ]] || { fail 'Invalid mirror base URL.'; return 1; }
+    while [[ $MIRROR == */ ]]; do MIRROR=${MIRROR%/}; done
     [[ $NETWORK_STACK =~ ^(auto|ipv4|ipv6|dual)$ && $NETWORK_MODE =~ ^(auto|dhcp|static)$ ]] || { fail 'Invalid --networkstack or --network value.'; return 1; }
     [[ -z $ADAPTER || $ADAPTER =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$ ]] || { fail 'Invalid interface name.'; return 1; }
     for value in "$HOTPLUG" "$ENABLE_IPV6" "${CLOUD_KERNEL:-0}" "${FAIL2BAN:-0}"; do
@@ -991,16 +993,87 @@ http_ok() {
     status=$(http_status "$1") && [[ $status == 200 ]]
 }
 
-download() {
+# Verified HTTPS mirror pools (CN and Global maintained separately)
+DEBIAN_MIRRORS_CN=(
+    https://mirrors.tuna.tsinghua.edu.cn/debian
+    https://mirrors.ustc.edu.cn/debian
+    https://mirror.nju.edu.cn/debian
+    https://mirrors.zju.edu.cn/debian
+    https://mirrors.aliyun.com/debian
+    https://mirrors.tencent.com/debian
+    https://mirrors.huaweicloud.com/debian
+)
+DEBIAN_MIRRORS_GLOBAL=(
+    https://deb.debian.org/debian
+    https://ftp.debian.org/debian
+    https://ftp.yz.yamagata-u.ac.jp/pub/linux/debian
+    https://ftp.acc.umu.se/debian
+)
+DEBIAN_FIRMWARE_CN=(
+    https://mirrors.ustc.edu.cn/debian-cdimage/firmware
+    https://mirrors.zju.edu.cn/debian-cdimage/firmware
+)
+DEBIAN_FIRMWARE_GLOBAL=(
+    https://cdimage.debian.org/cdimage/firmware
+)
+ALPINE_MIRRORS_CN=(
+    https://mirrors.tuna.tsinghua.edu.cn/alpine
+    https://mirrors.ustc.edu.cn/alpine
+    https://mirror.nju.edu.cn/alpine
+    https://mirrors.zju.edu.cn/alpine
+    https://mirrors.aliyun.com/alpine
+    https://mirrors.tencent.com/alpine
+)
+ALPINE_MIRRORS_GLOBAL=(
+    https://dl-cdn.alpinelinux.org/alpine
+    https://mirrors.edge.kernel.org/alpine
+    https://ftp.acc.umu.se/mirror/alpinelinux.org
+)
+UBUNTU_CLOUD_CN=(
+    https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images
+    https://mirrors.ustc.edu.cn/ubuntu-cloud-images
+    https://mirror.nju.edu.cn/ubuntu-cloud-images
+    https://mirrors.zju.edu.cn/ubuntu-cloud-images
+    https://mirrors.huaweicloud.com/ubuntu-cloud-images
+)
+UBUNTU_CLOUD_GLOBAL=(
+    https://cloud-images.ubuntu.com
+)
+
+build_mirror_pool() {
+    local -n out_pool=$1 cn_pool=$2 global_pool=$3
+    local explicit=${4:-} candidate
+    local -A seen=()
+    out_pool=()
+    if [[ -n $explicit ]]; then
+        while [[ $explicit == */ ]]; do explicit=${explicit%/}; done
+        if [[ -n $explicit ]]; then
+            out_pool+=("$explicit")
+            seen[$explicit]=1
+        fi
+    fi
+    if [[ $REGION == cn ]]; then
+        for candidate in "${cn_pool[@]}"; do
+            if [[ -z ${seen[$candidate]:-} ]]; then out_pool+=("$candidate"); seen[$candidate]=1; fi
+        done
+    fi
+    for candidate in "${global_pool[@]}"; do
+        if [[ -z ${seen[$candidate]:-} ]]; then out_pool+=("$candidate"); seen[$candidate]=1; fi
+    done
+}
+
+download_try() {
     local url=$1 destination=$2 label=${3:-}
     local -a progress_flags=(--silent --show-error)
     if [[ -n $label ]]; then
         log INFO "Downloading $label..."
         if [[ -t 2 ]]; then progress_flags=(--progress-bar); fi
     fi
-    curl_mirror "$url" "${progress_flags[@]}" --connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 \
-        --output "$destination"
-    [[ -s $destination ]] || die "Empty download: ${destination##*/}."
+    if ! curl_mirror "$url" "${progress_flags[@]}" --connect-timeout 15 --retry 2 --retry-delay 1 --speed-limit 1024 --speed-time 30 \
+        --output "$destination" || [[ ! -s $destination ]]; then
+        rm -f "$destination"
+        return 1
+    fi
 }
 
 manifest_hash() {
@@ -1012,72 +1085,143 @@ manifest_hash() {
         END { if (count!=1) exit 1; print digest }' "$1"
 }
 
-verify_download() {
+verify_download_try() {
     local directory=$1 name=$2 hash
-    hash=$(manifest_hash "$directory/SHA256SUMS" "$3") || die "SHA256SUMS does not contain a unique digest for $3."
-    (cd "$directory"; printf '%s  %s\n' "$hash" "$name" | sha256sum -c -)
+    hash=$(manifest_hash "$directory/SHA256SUMS" "$3") || return 1
+    (cd "$directory"; printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) || return 1
     log ' OK ' "Verified SHA-256: $name."
 }
 
 fetch_debian() {
     local candidate url prefix="netboot/debian-installer/$TARGET_ARCH" firmware_url available
-    local -a mirrors=()
-    if [[ -n $MIRROR ]]; then mirrors+=("${MIRROR%/}"); fi
-    if [[ $REGION == cn ]]; then
-        mirrors+=(https://mirrors.tuna.tsinghua.edu.cn/debian https://mirrors.ustc.edu.cn/debian
-            https://mirror.nju.edu.cn/debian https://mirror.sjtu.edu.cn/debian)
-    fi
-    mirrors+=(https://deb.debian.org/debian https://mirrors.ocf.berkeley.edu/debian https://ftp.yz.yamagata-u.ac.jp/pub/linux/debian)
+    local -a mirrors=() fw_mirrors=()
+    build_mirror_pool mirrors DEBIAN_MIRRORS_CN DEBIAN_MIRRORS_GLOBAL "$MIRROR"
+    MIRROR_SELECTED=
     for candidate in "${mirrors[@]}"; do
         url=$candidate/dists/$TARGET_CODENAME/main/installer-$TARGET_ARCH/current/images
-        if http_ok "$url/SHA256SUMS"; then MIRROR_SELECTED=$candidate; break; fi
+        if ! http_ok "$url/SHA256SUMS" ||
+           ! ( http_ok "$candidate/dists/$TARGET_CODENAME/InRelease" || http_ok "$candidate/dists/$TARGET_CODENAME/Release" ); then
+            log WARN "Debian mirror $candidate is unreachable or incomplete; trying next mirror."
+            continue
+        fi
+        log INFO "Trying Debian installer mirror: $candidate"
+        if download_try "$url/SHA256SUMS" "$WORK_DIR/SHA256SUMS" &&
+           download_try "$url/$prefix/linux" "$WORK_DIR/vmlinuz" "Debian $TARGET_VER_FULL kernel ($TARGET_ARCH)" &&
+           download_try "$url/$prefix/initrd.gz" "$WORK_DIR/upstream.initrd" "Debian $TARGET_VER_FULL initrd ($TARGET_ARCH)" &&
+           verify_download_try "$WORK_DIR" vmlinuz "$prefix/linux" &&
+           verify_download_try "$WORK_DIR" upstream.initrd "$prefix/initrd.gz"; then
+            MIRROR_SELECTED=$candidate
+            break
+        fi
+        rm -f "$WORK_DIR/SHA256SUMS" "$WORK_DIR/vmlinuz" "$WORK_DIR/upstream.initrd"
+        log WARN "Debian mirror $candidate failed download or SHA-256 verification; trying next mirror."
     done
-    [[ -n $MIRROR_SELECTED ]] || die 'No Debian installer SHA256SUMS endpoint returned HTTP 200.'
-    log INFO "Debian installer mirror: $MIRROR_SELECTED"
-    download "$url/SHA256SUMS" "$WORK_DIR/SHA256SUMS"
-    download "$url/$prefix/linux" "$WORK_DIR/vmlinuz" "Debian $TARGET_VER_FULL kernel ($TARGET_ARCH)"
-    download "$url/$prefix/initrd.gz" "$WORK_DIR/upstream.initrd" "Debian $TARGET_VER_FULL initrd ($TARGET_ARCH)"
-    verify_download "$WORK_DIR" vmlinuz "$prefix/linux"
-    verify_download "$WORK_DIR" upstream.initrd "$prefix/initrd.gz"
+    [[ -n $MIRROR_SELECTED ]] || die 'All Debian installer mirrors failed download or verification.'
+    log ' OK ' "Debian installer mirror selected: $MIRROR_SELECTED"
     SECURITY_URI=https://security.debian.org/debian-security
-    if [[ $REGION == cn ]]; then SECURITY_URI=https://mirrors.tuna.tsinghua.edu.cn/debian-security; fi
+    if [[ $REGION == cn ]]; then
+        local -a sec_candidates=()
+        for candidate in "${DEBIAN_MIRRORS_CN[@]}"; do
+            if [[ $MIRROR_SELECTED == "$candidate" ]]; then sec_candidates+=("$candidate"); break; fi
+        done
+        for candidate in "${DEBIAN_MIRRORS_CN[@]}"; do
+            if (( ${#sec_candidates[@]} == 0 )) || [[ $candidate != "${sec_candidates[0]}" ]]; then sec_candidates+=("$candidate"); fi
+        done
+        for candidate in "${sec_candidates[@]}"; do
+            if http_ok "${candidate%/debian}/debian-security/dists/$TARGET_CODENAME-security/Release"; then
+                SECURITY_URI=${candidate%/debian}/debian-security
+                break
+            fi
+        done
+    fi
     if [[ $FIRMWARE == 1 ]]; then
         available=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
         (( available >= 2097152 )) || die 'Firmware packaging requires 2 GiB free in the work directory.'
-        firmware_url=https://cdimage.debian.org/cdimage/firmware/$TARGET_CODENAME/current
-        mkdir "$WORK_DIR/firmware"
-        download "$firmware_url/SHA256SUMS" "$WORK_DIR/firmware/SHA256SUMS"
-        download "$firmware_url/firmware.cpio.gz" "$WORK_DIR/firmware/firmware.cpio.gz" "Debian $TARGET_VER_FULL firmware"
-        verify_download "$WORK_DIR/firmware" firmware.cpio.gz firmware.cpio.gz
+        mkdir -p "$WORK_DIR/firmware"
+        build_mirror_pool fw_mirrors DEBIAN_FIRMWARE_CN DEBIAN_FIRMWARE_GLOBAL
+        local fw_ok=0
+        for candidate in "${fw_mirrors[@]}"; do
+            firmware_url=$candidate/$TARGET_CODENAME/current
+            if download_try "$firmware_url/SHA256SUMS" "$WORK_DIR/firmware/SHA256SUMS" &&
+               download_try "$firmware_url/firmware.cpio.gz" "$WORK_DIR/firmware/firmware.cpio.gz" "Debian $TARGET_VER_FULL firmware" &&
+               verify_download_try "$WORK_DIR/firmware" firmware.cpio.gz firmware.cpio.gz; then
+                fw_ok=1
+                break
+            fi
+            rm -f "$WORK_DIR/firmware/SHA256SUMS" "$WORK_DIR/firmware/firmware.cpio.gz"
+            log WARN "Debian firmware mirror $candidate failed; trying next mirror."
+        done
+        (( fw_ok == 1 )) || die 'All Debian firmware mirrors failed download or verification.'
     fi
 }
 
 select_ubuntu_image() {
-    local candidate name=$TARGET_CODENAME-server-cloudimg-$TARGET_ARCH.img
-    local -a mirrors=()
-    if [[ -n $MIRROR ]]; then mirrors+=("${MIRROR%/}"); fi
-    if [[ $REGION == cn ]]; then
-        mirrors+=(https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images https://mirrors.ustc.edu.cn/ubuntu-cloud-images)
+    local candidate name=$TARGET_CODENAME-server-cloudimg-$TARGET_ARCH.img hash canonical_hash=
+    local -a mirrors=() ordered=()
+    build_mirror_pool mirrors UBUNTU_CLOUD_CN UBUNTU_CLOUD_GLOBAL "$MIRROR"
+    if download_try "https://cloud-images.ubuntu.com/$TARGET_CODENAME/current/SHA256SUMS" "$WORK_DIR/SHA256SUMS.official"; then
+        canonical_hash=$(manifest_hash "$WORK_DIR/SHA256SUMS.official" "$name" 2>/dev/null || true)
+        rm -f "$WORK_DIR/SHA256SUMS.official"
     fi
-    mirrors+=(https://cloud-images.ubuntu.com)
+    MIRROR_SELECTED=
     for candidate in "${mirrors[@]}"; do
-        if http_ok "$candidate/$TARGET_CODENAME/current/SHA256SUMS" && http_ok "$candidate/$TARGET_CODENAME/current/$name"; then
+        if ! http_ok "$candidate/$TARGET_CODENAME/current/SHA256SUMS" || ! http_ok "$candidate/$TARGET_CODENAME/current/$name"; then
+            log WARN "Ubuntu cloud mirror $candidate is unreachable; trying next mirror."
+            continue
+        fi
+        if download_try "$candidate/$TARGET_CODENAME/current/SHA256SUMS" "$WORK_DIR/SHA256SUMS" &&
+           hash=$(manifest_hash "$WORK_DIR/SHA256SUMS" "$name"); then
+            if [[ -n $canonical_hash && $candidate != "$MIRROR" && $candidate != https://cloud-images.ubuntu.com && $hash != "$canonical_hash" ]]; then
+                rm -f "$WORK_DIR/SHA256SUMS"
+                log WARN "Ubuntu cloud mirror $candidate is out of sync with official SHA256SUMS; trying next mirror."
+                continue
+            fi
             MIRROR_SELECTED=$candidate
             IMAGE_URL=$candidate/$TARGET_CODENAME/current/$name
+            UBU_IMAGE_HASH=$hash
             break
         fi
+        rm -f "$WORK_DIR/SHA256SUMS"
+        log WARN "Ubuntu cloud mirror $candidate manifest failed; trying next mirror."
     done
-    [[ -n $MIRROR_SELECTED ]] || die 'No Ubuntu cloud mirror returned both the requested image and SHA256SUMS.'
-    UBU_SUMS_URL=${IMAGE_URL%/*}/SHA256SUMS
-    download "$UBU_SUMS_URL" "$WORK_DIR/SHA256SUMS"
-    UBU_IMAGE_HASH=$(manifest_hash "$WORK_DIR/SHA256SUMS" "$name") || die "Ubuntu manifest does not list $name."
-    log ' OK ' "Ubuntu image and SHA-256 manifest located: $name."
+    [[ -n $MIRROR_SELECTED ]] || die 'All Ubuntu cloud mirrors failed manifest or image checks.'
+    ordered=("$MIRROR_SELECTED")
+    for candidate in "${mirrors[@]}"; do
+        if [[ $candidate != "$MIRROR_SELECTED" ]]; then ordered+=("$candidate"); fi
+    done
+    UBU_MIRRORS="${ordered[*]}"
+    log ' OK ' "Ubuntu image and SHA-256 manifest located on $MIRROR_SELECTED: $name."
+    local apt_base= apt_dir=ubuntu
+    local -a apt_candidates=()
+    if [[ $TARGET_ARCH == arm64 ]]; then apt_dir=ubuntu-ports; fi
+    if [[ $REGION == cn ]]; then
+        for candidate in "${UBUNTU_CLOUD_CN[@]}"; do
+            if [[ $MIRROR_SELECTED == "$candidate" ]]; then
+                apt_candidates+=("${candidate%/ubuntu-cloud-images}")
+                break
+            fi
+        done
+        for candidate in "${UBUNTU_CLOUD_CN[@]}"; do
+            local base=${candidate%/ubuntu-cloud-images}
+            if (( ${#apt_candidates[@]} == 0 )) || [[ $base != "${apt_candidates[0]}" ]]; then
+                apt_candidates+=("$base")
+            fi
+        done
+        for candidate in "${apt_candidates[@]}"; do
+            if http_ok "$candidate/$apt_dir/dists/$TARGET_CODENAME/Release" &&
+               http_ok "$candidate/$apt_dir/dists/$TARGET_CODENAME-updates/Release" &&
+               http_ok "$candidate/$apt_dir/dists/$TARGET_CODENAME-security/Release"; then
+                apt_base=$candidate
+                break
+            fi
+        done
+    fi
     if [[ $TARGET_ARCH == arm64 ]]; then
         APT_URI=https://ports.ubuntu.com/ubuntu-ports SECURITY_URI=https://ports.ubuntu.com/ubuntu-ports
-        if [[ $REGION == cn ]]; then APT_URI=https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports; SECURITY_URI=$APT_URI; fi
+        if [[ -n $apt_base ]]; then APT_URI=$apt_base/ubuntu-ports; SECURITY_URI=$APT_URI; fi
     else
         APT_URI=https://archive.ubuntu.com/ubuntu SECURITY_URI=https://security.ubuntu.com/ubuntu
-        if [[ $REGION == cn ]]; then APT_URI=https://mirrors.tuna.tsinghua.edu.cn/ubuntu; SECURITY_URI=$APT_URI; fi
+        if [[ -n $apt_base ]]; then APT_URI=$apt_base/ubuntu; SECURITY_URI=$APT_URI; fi
     fi
 }
 
@@ -1085,25 +1229,33 @@ fetch_alpine() {
     local candidate base architecture=x86_64
     local -a mirrors=()
     if [[ $TARGET_ARCH == arm64 ]]; then architecture=aarch64; fi
-    if [[ $REGION == cn ]]; then
-        mirrors+=(https://mirrors.tuna.tsinghua.edu.cn/alpine https://mirror.nju.edu.cn/alpine https://mirrors.ustc.edu.cn/alpine)
-    fi
-    mirrors+=(https://dl-cdn.alpinelinux.org/alpine https://mirrors.kernel.org/alpine)
+    build_mirror_pool mirrors ALPINE_MIRRORS_CN ALPINE_MIRRORS_GLOBAL
+    ALPINE_MAIN=
     for candidate in "${mirrors[@]}"; do
         base=$candidate/latest-stable/releases/$architecture/netboot
-        if http_ok "$base/vmlinuz-lts" && http_ok "$base/initramfs-lts" && http_ok "$base/modloop-lts"; then
+        if ! http_ok "$base/vmlinuz-lts" || ! http_ok "$base/initramfs-lts" || ! http_ok "$base/modloop-lts" ||
+           ! http_ok "$candidate/latest-stable/main/$architecture/APKINDEX.tar.gz" ||
+           ! http_ok "$candidate/latest-stable/community/$architecture/APKINDEX.tar.gz"; then
+            log WARN "Alpine mirror $candidate is unreachable or incomplete; trying next mirror."
+            continue
+        fi
+        log INFO "Trying Alpine netboot mirror: $candidate"
+        if download_try "$base/vmlinuz-lts" "$WORK_DIR/vmlinuz" "Alpine netboot kernel ($architecture)" &&
+           download_try "$base/initramfs-lts" "$WORK_DIR/upstream.initrd" "Alpine netboot initramfs ($architecture)" &&
+           gzip -t "$WORK_DIR/upstream.initrd" &&
+           gzip -dc "$WORK_DIR/upstream.initrd" | cpio --list --quiet 2>/dev/null | awk '/^(\.\/)?init$/ {found=1} END {exit !found}' &&
+           download_try "$base/modloop-lts" "$WORK_DIR/modloop-lts" "Alpine netboot modloop ($architecture)"; then
             ALPINE_MAIN=$candidate/latest-stable/main
             MODLOOP_URL=$base/modloop-lts
             break
         fi
+        rm -f "$WORK_DIR/vmlinuz" "$WORK_DIR/upstream.initrd" "$WORK_DIR/modloop-lts"
+        log WARN "Alpine mirror $candidate failed download or archive check; trying next mirror."
     done
-    [[ -n $ALPINE_MAIN ]] || die 'No Alpine latest-stable mirror offers all netboot components.'
-    download "$base/vmlinuz-lts" "$WORK_DIR/vmlinuz" "Alpine netboot kernel ($architecture)"
-    download "$base/initramfs-lts" "$WORK_DIR/upstream.initrd" "Alpine netboot initramfs ($architecture)"
-    download "$MODLOOP_URL" "$WORK_DIR/modloop-lts" "Alpine netboot modloop ($architecture)"
+    [[ -n $ALPINE_MAIN ]] || die 'All Alpine latest-stable mirrors failed download.'
     ALPINE_MODLOOP_SHA256=$(sha256sum "$WORK_DIR/modloop-lts")
     ALPINE_MODLOOP_SHA256=${ALPINE_MODLOOP_SHA256%% *}
-    log ' OK ' "Downloaded Alpine netboot kernel, initramfs and modloop ($architecture)."
+    log ' OK ' "Downloaded Alpine netboot kernel, initramfs and modloop ($architecture) from ${ALPINE_MAIN%/latest-stable/main}."
     if [[ $TARGET_OS == ubuntu ]]; then
         select_ubuntu_image
     else
@@ -1821,9 +1973,9 @@ generate_debian_disk_hook() {
 
 generate_alpine_env() {
     local TARGET_DISK=${TARGET_DISKS[0]}
-    local UBU_SUMS_URL=${UBU_SUMS_URL:-} UBU_IMAGE_HASH=${UBU_IMAGE_HASH:-}
+    local UBU_IMAGE_HASH=${UBU_IMAGE_HASH:-} UBU_MIRRORS=${UBU_MIRRORS:-}
     shell_assignments TARGET_OS TARGET_DISK TARGET_CODENAME TARGET_ARCH IMAGE_URL IMAGE_TYPE ALPINE_MAIN ALPINE_MODLOOP_SHA256 \
-        CONSOLE EFI UBU_SUMS_URL UBU_IMAGE_HASH ROOT_PASS_HASH
+        CONSOLE EFI UBU_IMAGE_HASH UBU_MIRRORS ROOT_PASS_HASH
 }
 
 generate_alpine_runner() {
@@ -1860,6 +2012,7 @@ finish() {
     trap - EXIT
     if [ "$status" -ne 0 ]; then
         printf '[FAIL] Stopped during %s (exit %s). Automatic reboot cancelled.\n' "$step" "$status"
+        cd /
         for target in /mnt/sys /mnt/proc /mnt/dev /mnt/boot/efi /mnt/boot /mnt /tmp/reinstall-probe /tmp/reinstall-images; do
             if mountpoint -q "$target"; then umount "$target" || printf '[WARN] Could not unmount %s\n' "$target"; fi
         done
@@ -1936,24 +2089,57 @@ find_ubuntu_partitions() {
 }
 
 write_ubuntu() {
-    step='allocating image space'
-    mkdir -p /tmp/reinstall-images
-    cd /tmp/reinstall-images
-    image=${IMAGE_URL##*/}
-    image_size=$(fetch "$IMAGE_URL" --head --output /dev/null --write-out '%header{content-length}')
-    case $image_size in ''|*[!0-9]*) stop 'The Ubuntu mirror did not report an image size.' ;; esac
-    memory_available=$(awk '/^MemAvailable:/ {print $2*1024; exit}' /proc/meminfo | awk '{printf "%.0f\n", $1}')
-    [ "$memory_available" -ge "$((image_size + 100 * 1024 * 1024))" ] || stop 'Not enough available RAM to verify the Ubuntu image before writing.'
-    mount -t tmpfs -o "size=$((image_size + 16 * 1024 * 1024)),mode=0700" tmpfs /tmp/reinstall-images
-    # Reenter the directory after mounting over it.
-    cd /tmp/reinstall-images
     step='downloading and verifying the Ubuntu image'
-    fetch "$UBU_SUMS_URL" --max-filesize 8388608 --output SHA256SUMS
-    digest=$(manifest_hash SHA256SUMS "$image") || stop "SHA256SUMS does not contain a unique digest for $image."
-    [ "$digest" = "$UBU_IMAGE_HASH" ] || stop 'The Ubuntu image checksum changed after staging. Restage InstallNET.'
-    notice "Downloading $image ($(((image_size + 1048575) / 1048576)) MiB)..."
-    fetch --progress "$IMAGE_URL" --max-filesize "$image_size" --output "$image"
-    printf '%s  %s\n' "$digest" "$image" | sha256sum -c -
+    [ -n "${UBU_MIRRORS:-}" ] || stop 'No Ubuntu cloud mirrors were configured.'
+    mkdir -p /tmp/reinstall-images
+    image=${IMAGE_URL##*/}
+    downloaded=0
+    for mirror_base in $UBU_MIRRORS; do
+        candidate_sums="$mirror_base/$TARGET_CODENAME/current/SHA256SUMS"
+        candidate_img="$mirror_base/$TARGET_CODENAME/current/$image"
+        cd /
+        if mountpoint -q /tmp/reinstall-images; then umount /tmp/reinstall-images || stop 'Could not reset image staging tmpfs.'; fi
+        if ! image_size=$(fetch "$candidate_img" --head --output /dev/null --write-out '%header{content-length}'); then
+            printf '[WARN] Ubuntu mirror %s failed size probe; trying next mirror.\n' "$mirror_base"
+            continue
+        fi
+        case $image_size in
+            ''|0*|*[!0-9]*|????????????*)
+                printf '[WARN] Ubuntu mirror %s reported an invalid image size; trying next mirror.\n' "$mirror_base"
+                continue ;;
+        esac
+        memory_available=$(awk '/^MemAvailable:/ {print $2*1024; exit}' /proc/meminfo | awk '{printf "%.0f\n", $1}')
+        if [ "$memory_available" -lt "$((image_size + 100 * 1024 * 1024))" ]; then
+            printf '[WARN] Ubuntu mirror %s reported image size exceeding available RAM; trying next mirror.\n' "$mirror_base"
+            continue
+        fi
+        mount -t tmpfs -o "size=$((image_size + 16 * 1024 * 1024)),mode=0700" tmpfs /tmp/reinstall-images
+        # Reenter the directory after mounting over it.
+        cd /tmp/reinstall-images
+        if ! fetch "$candidate_sums" --max-filesize 8388608 --output SHA256SUMS; then
+            printf '[WARN] Failed to download SHA256SUMS from %s; trying next mirror.\n' "$mirror_base"
+            continue
+        fi
+        if ! digest=$(manifest_hash SHA256SUMS "$image") || [ "$digest" != "$UBU_IMAGE_HASH" ]; then
+            printf '[WARN] Ubuntu mirror %s manifest does not match staged checksum; trying next mirror.\n' "$mirror_base"
+            continue
+        fi
+        notice "Downloading $image ($(((image_size + 1048575) / 1048576)) MiB) from $mirror_base..."
+        if ! fetch --progress "$candidate_img" --max-filesize "$image_size" --output "$image"; then
+            printf '[WARN] Failed to download %s from %s; trying next mirror.\n' "$image" "$mirror_base"
+            continue
+        fi
+        if ! printf '%s  %s\n' "$digest" "$image" | sha256sum -c -; then
+            printf '[WARN] Checksum mismatch for %s from %s; trying next mirror.\n' "$image" "$mirror_base"
+            continue
+        fi
+        downloaded=1
+        break
+    done
+    if [ "$downloaded" != 1 ]; then
+        cd /
+        stop 'All Ubuntu cloud mirrors failed to download and verify the image.'
+    fi
     size=$(qemu-img info -f qcow2 --output=json "$image" | awk '/"virtual-size"[[:space:]]*:/ {gsub(/[^0-9]/,"",$0); print; exit}')
     case $size in ''|*[!0-9]*) stop 'Cannot read the expanded QCOW2 size.' ;; esac
     [ "$size" -gt 0 ] && [ "$size" -le "$(blockdev --getsize64 "$TARGET_DISK")" ] || stop 'The expanded image is larger than the target disk.'
