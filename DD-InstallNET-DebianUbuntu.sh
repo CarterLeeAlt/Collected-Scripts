@@ -2421,11 +2421,21 @@ main() {
     if [[ $LOADER == 1 ]]; then
         log ' OK ' "Loader exported to $HOME/loader."
         summary_row 'Kernel arguments' "$BOOT_ARGS"
+        if [[ -n $GENERATED_PASSWORD ]]; then summary_row 'Generated root password' "$GENERATED_PASSWORD"; fi
     else
         log ' OK ' 'Installation is staged. Reboot through GRUB to begin.'
         log WARN 'The installer will overwrite the selected disks. Use the console to monitor the installation.'
+        if [[ -n $GENERATED_PASSWORD ]]; then summary_row 'Generated root password' "$GENERATED_PASSWORD"; fi
+        if [[ -t 1 ]]; then
+            printf '\n\033[1;33m================================================================\033[0m\n'
+            printf '\033[1;33m>>> NEXT STEP: Run '\''reboot'\'' to start the installation. <<<\033[0m\n'
+            printf '\033[1;33m================================================================\033[0m\n'
+        else
+            printf '\n================================================================\n'
+            printf '>>> NEXT STEP: Run '\''reboot'\'' to start the installation. <<<\n'
+            printf '================================================================\n'
+        fi
     fi
-    if [[ -n $GENERATED_PASSWORD ]]; then summary_row 'Generated root password' "$GENERATED_PASSWORD"; fi
     exit 0
 }
 
